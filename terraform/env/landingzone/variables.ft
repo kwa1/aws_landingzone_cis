@@ -1,0 +1,77 @@
+variable "project_name" {
+  description = "Short name used for resource naming."
+  type        = string
+  default     = "lz"
+}
+
+variable "environment" {
+  description = "Environment name (e.g. prod, dev)."
+  type        = string
+  default     = "prod"
+}
+
+variable "aws_region" {
+  description = "AWS region to deploy into."
+  type        = string
+  default     = "eu-west-2"
+}
+
+variable "vpc_cidr" {
+  description = "CIDR block for the VPC."
+  type        = string
+  default     = "10.0.0.0/16"
+}
+
+variable "az_count" {
+  description = "Number of Availability Zones to use (2 or 3 recommended)."
+  type        = number
+  default     = 3
+}
+
+variable "enable_nat_gateway" {
+  description = "Whether to create NAT gateways for private subnet egress."
+  type        = bool
+  default     = true
+}
+
+variable "single_nat_gateway" {
+  description = "Use a single NAT gateway (cost-saving, less resilient). Recommended false for production."
+  type        = bool
+  default     = false
+}
+
+variable "enable_vpc_endpoints" {
+  description = "Enable common interface/gateway VPC endpoints for private AWS service access."
+  type        = bool
+  default     = true
+}
+
+variable "log_retention_days" {
+  description = "CloudWatch log retention in days for VPC flow logs."
+  type        = number
+  default     = 365
+}
+
+variable "cloudtrail_log_retention_days" {
+  description = "CloudWatch log retention in days for CloudTrail logs."
+  type        = number
+  default     = 365
+}
+
+variable "enable_security_hub_cis" {
+  description = "Subscribe Security Hub to the CIS AWS Foundations Benchmark standard."
+  type        = bool
+  default     = true
+}
+
+variable "enable_security_hub_afsbp" {
+  description = "Subscribe Security Hub to AWS Foundational Security Best Practices."
+  type        = bool
+  default     = true
+}
+
+variable "tags" {
+  description = "Additional tags to apply to resources."
+  type        = map(string)
+  default     = {}
+}
