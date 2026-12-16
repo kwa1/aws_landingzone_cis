@@ -1,0 +1,520 @@
+##############################################################################
+# .github/workflows/terraform.yml
+#
+# Enterprise CI/CD pipeline — AWS Secure Landing Zone (CIS-aligned).
+#
+# Jobs:
+#   validate   — fmt, init, validate, tfsec, checkov  (all branches/PRs)
+#   plan       — terraform plan + cost estimate (PRs: posts comment)
+#   apply      — terraform apply (push to main/master, manual approval gate)
+#   drift      — scheduled daily drift detection, notifies on change
+#   destroy    — manual only, separate approval environment
+#
+# Required GitHub Secrets:
+#   AWS_ROLE_ARN           — OIDC IAM role ARN (no long-lived keys)
+#   TF_STATE_BUCKET        — S3 state bucket name
+#   TF_STATE_LOCK_TABLE    — DynamoDB lock table name
+#   TF_STATE_KMS_KEY_ID    — KMS key ID for state encryption
+#   TF_STATE_REGION        — Region of the state bucket (e.g. eu-west-2)
+#
+# Optional Secrets:
+#   INFRACOST_API_KEY      — Infracost cost estimation (free tier available)
+#   SLACK_WEBHOOK_URL      — Slack incoming webhook for notifications
+#
+# Optional Repository Variables:
+#   TF_VERSION             — Terraform version to pin (default: 1.7.5)
+#   TF_WORKING_DIR         — Relative path to landingzone (default below)
+##############################################################################
+
+name: "Terraform — AWS Landing Zone"
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/terraform.yml'
+  pull_request:
+    branches: [main, master]
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/terraform.yml'
+  schedule:
+    # Daily drift detection at 06:00 UTC
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Terraform action'
+        required: true
+        default: 'plan'
+        type: choice
+        options: [plan, apply, destroy]
+
+concurrency:
+  group: terraform-${{ github.ref }}
+  cancel-in-progress: false   # never cancel an in-flight apply
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+  security-events: write      # for SARIF upload
+
+env:
+  TF_VERSION:     ${{ vars.TF_VERSION || '1.7.5' }}
+  TF_WORKING_DIR: ${{ vars.TF_WORKING_DIR || 'terraform/envs/landingzone' }}
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT:       "false"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Reusable step: configure OIDC + init backend
+# ─────────────────────────────────────────────────────────────────────────────
+jobs:
+  # ───────────────────────────────────────────────────────────────────────────
+  # 1. VALIDATE — lint, security scan, validate (all branches / PRs)
+  # ───────────────────────────────────────────────────────────────────────────
+  validate:
+    name: "Validate & Security Scan"
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform ${{ env.TF_VERSION }}
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume:    ${{ secrets.AWS_ROLE_ARN }}
+          aws-region:        ${{ secrets.TF_STATE_REGION }}
+          role-session-name: GitHubActions-Validate
+
+      # ── Build Lambda ZIPs (must precede any terraform operation that
+      #    references filebase64sha256("…/lambda/*.zip")) ───────────────────
+      - name: Set up Python for Lambda build
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Lambda deployment packages
+        run: make build-lambdas
+        working-directory: ${{ github.workspace }}
+
+      # ── Format ────────────────────────────────────────────────────────────
+      - name: Terraform fmt check
+        id: fmt
+        run: terraform fmt -check -recursive -diff
+
+      # ── Init (no backend — validation only) ───────────────────────────────
+      - name: Terraform init (no backend)
+        run: terraform init -backend=false
+
+      # ── Validate ──────────────────────────────────────────────────────────
+      - name: Terraform validate
+        id: validate
+        run: terraform validate -no-color
+
+      # ── tfsec ─────────────────────────────────────────────────────────────
+      - name: Run tfsec
+        uses: aquasecurity/tfsec-action@v1.0.3
+        with:
+          working_directory: ${{ env.TF_WORKING_DIR }}
+          soft_fail: false
+          format: sarif
+          sarif_file: tfsec.sarif
+
+      - name: Upload tfsec SARIF to Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: ${{ env.TF_WORKING_DIR }}/tfsec.sarif
+
+      # ── Checkov (CIS policy-as-code) ──────────────────────────────────────
+      - name: Run Checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory:    ${{ env.TF_WORKING_DIR }}
+          framework:    terraform
+          output_format: sarif
+          output_file_path: checkov.sarif
+          soft_fail:    false
+          check: >-
+            CKV_AWS_1,CKV_AWS_2,CKV_AWS_3,CKV_AWS_7,CKV_AWS_18,CKV_AWS_19,
+            CKV_AWS_20,CKV_AWS_21,CKV_AWS_24,CKV_AWS_25,CKV_AWS_26,CKV_AWS_35,
+            CKV_AWS_36,CKV_AWS_37,CKV_AWS_38,CKV_AWS_39,CKV_AWS_40,CKV_AWS_41,
+            CKV_AWS_57,CKV_AWS_63,CKV_AWS_66,CKV_AWS_67,CKV_AWS_68,CKV_AWS_76,
+            CKV_AWS_86,CKV_AWS_117,CKV_AWS_119,CKV_AWS_143,CKV_AWS_144,
+            CKV_AWS_145,CKV_AWS_273,CKV2_AWS_1,CKV2_AWS_6,CKV2_AWS_11,
+            CKV2_AWS_38,CKV2_AWS_62
+
+      - name: Upload Checkov SARIF to Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: ${{ env.TF_WORKING_DIR }}/checkov.sarif
+
+      # ── Post validate result to PR ─────────────────────────────────────────
+      - name: Post validation summary to PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const outcome = {
+              fmt:      '${{ steps.fmt.outcome }}',
+              validate: '${{ steps.validate.outcome }}'
+            };
+            const icon = o => o === 'success' ? '✅' : '❌';
+            const body = `## 🔍 Terraform Validation
+            | Check | Result |
+            |-------|--------|
+            | Format (\`terraform fmt\`) | ${icon(outcome.fmt)} ${outcome.fmt} |
+            | Validate (\`terraform validate\`) | ${icon(outcome.validate)} ${outcome.validate} |
+            | tfsec | see Security tab |
+            | Checkov | see Security tab |`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: context.issue.number, body,
+            });
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 2. PLAN — full plan on PRs + manual dispatch
+  # ───────────────────────────────────────────────────────────────────────────
+  plan:
+    name: "Terraform Plan"
+    runs-on: ubuntu-latest
+    needs: validate
+    if: |
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'plan')
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume:    ${{ secrets.AWS_ROLE_ARN }}
+          aws-region:        ${{ secrets.TF_STATE_REGION }}
+          role-session-name: GitHubActions-Plan
+
+      - name: Terraform init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=landingzone/terraform.tfstate" \
+            -backend-config="region=${{ secrets.TF_STATE_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="kms_key_id=${{ secrets.TF_STATE_KMS_KEY_ID }}" \
+            -backend-config="dynamodb_table=${{ secrets.TF_STATE_LOCK_TABLE }}"
+
+      - name: Terraform plan
+        id: plan
+        run: terraform plan -no-color -out=tfplan 2>&1 | tee plan_output.txt
+        continue-on-error: true
+
+      # ── Infracost cost estimate ────────────────────────────────────────────
+      - name: Setup Infracost
+        uses: infracost/actions/setup@v3
+        continue-on-error: true
+        with:
+          api-key: ${{ secrets.INFRACOST_API_KEY }}
+
+      - name: Generate cost estimate
+        continue-on-error: true
+        run: |
+          infracost breakdown --path=tfplan --format=table --out-file=infracost.txt 2>/dev/null || \
+            echo "Cost estimate unavailable (INFRACOST_API_KEY not set)" > infracost.txt
+
+      # ── Post plan comment (upsert) ─────────────────────────────────────────
+      - name: Post plan to PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const wd = '${{ env.TF_WORKING_DIR }}';
+            const plan = fs.readFileSync(`${wd}/plan_output.txt`, 'utf8');
+            const cost = (() => { try { return fs.readFileSync(`${wd}/infracost.txt`, 'utf8'); } catch { return ''; } })();
+            const truncated = plan.length > 55000 ? plan.slice(0, 55000) + '\n...[truncated]' : plan;
+            const outcome = '${{ steps.plan.outcome }}';
+            const statusIcon = outcome === 'success' ? '✅' : '❌';
+            const body = `## 🏗️ Terraform Plan ${statusIcon}
+
+            <details><summary>Show Plan Output</summary>
+
+            \`\`\`
+            ${truncated}
+            \`\`\`
+            </details>
+
+            ${cost ? `## 💰 Cost Estimate\n\`\`\`\n${cost}\n\`\`\`` : ''}
+
+            > Commit: \`${{ github.sha }}\` · Branch: \`${{ github.head_ref }}\``;
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find(c => c.body.includes('🏗️ Terraform Plan'));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                comment_id: existing.id, body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: context.issue.number, body,
+              });
+            }
+
+      - name: Fail if plan failed
+        if: steps.plan.outcome != 'success'
+        run: exit 1
+
+      - name: Upload plan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ github.sha }}
+          path: ${{ env.TF_WORKING_DIR }}/tfplan
+          retention-days: 5
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 3. APPLY — push to main/master (requires production environment approval)
+  # ───────────────────────────────────────────────────────────────────────────
+  apply:
+    name: "Terraform Apply"
+    runs-on: ubuntu-latest
+    needs: validate
+    if: |
+      (github.event_name == 'push' &&
+       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'apply')
+    environment:
+      name: production
+      url: https://console.aws.amazon.com/
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume:    ${{ secrets.AWS_ROLE_ARN }}
+          aws-region:        ${{ secrets.TF_STATE_REGION }}
+          role-session-name: GitHubActions-Apply
+
+      - name: Terraform init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=landingzone/terraform.tfstate" \
+            -backend-config="region=${{ secrets.TF_STATE_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="kms_key_id=${{ secrets.TF_STATE_KMS_KEY_ID }}" \
+            -backend-config="dynamodb_table=${{ secrets.TF_STATE_LOCK_TABLE }}"
+
+      - name: Terraform plan (pre-apply)
+        run: terraform plan -no-color -out=tfplan
+
+      - name: Terraform apply
+        id: apply
+        run: terraform apply -auto-approve -no-color tfplan 2>&1 | tee apply_output.txt
+
+      - name: Capture Terraform outputs
+        if: success()
+        run: terraform output -json > terraform_outputs.json
+
+      - name: Upload apply outputs
+        uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: terraform-outputs-${{ github.sha }}
+          path: ${{ env.TF_WORKING_DIR }}/terraform_outputs.json
+          retention-days: 30
+
+      # ── Slack notification ─────────────────────────────────────────────────
+      - name: Notify Slack — apply success
+        if: success() && secrets.SLACK_WEBHOOK_URL != ''
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": "✅ *Terraform Apply Succeeded* — `${{ github.repository }}`\nCommit: `${{ github.sha }}`\nActor: `${{ github.actor }}`\nBranch: `${{ github.ref_name }}`"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+      - name: Notify Slack — apply failure
+        if: failure() && secrets.SLACK_WEBHOOK_URL != ''
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": "❌ *Terraform Apply FAILED* — `${{ github.repository }}`\nCommit: `${{ github.sha }}`\nActor: `${{ github.actor }}`\nSee: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 4. DRIFT DETECTION — daily at 06:00 UTC (scheduled)
+  # ───────────────────────────────────────────────────────────────────────────
+  drift:
+    name: "Drift Detection"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule'
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume:    ${{ secrets.AWS_ROLE_ARN }}
+          aws-region:        ${{ secrets.TF_STATE_REGION }}
+          role-session-name: GitHubActions-Drift
+
+      - name: Terraform init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=landingzone/terraform.tfstate" \
+            -backend-config="region=${{ secrets.TF_STATE_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="kms_key_id=${{ secrets.TF_STATE_KMS_KEY_ID }}" \
+            -backend-config="dynamodb_table=${{ secrets.TF_STATE_LOCK_TABLE }}"
+
+      - name: Terraform plan (drift check)
+        id: drift
+        run: |
+          terraform plan -detailed-exitcode -no-color -refresh-only 2>&1 | tee drift_output.txt
+          echo "exitcode=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+        continue-on-error: true
+
+      # Exit code 2 means drift detected (changes present)
+      - name: Create GitHub issue on drift
+        if: steps.drift.outputs.exitcode == '2'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const drift = fs.readFileSync('${{ env.TF_WORKING_DIR }}/drift_output.txt', 'utf8');
+            const truncated = drift.length > 50000 ? drift.slice(0,50000) + '\n...[truncated]' : drift;
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo:  context.repo.repo,
+              title: `🚨 Terraform Drift Detected — ${new Date().toISOString().slice(0,10)}`,
+              labels: ['terraform', 'drift', 'security'],
+              body: `## Infrastructure Drift Detected\n\nTerraform detected differences between the state and live AWS resources.\n\n<details><summary>Drift Output</summary>\n\n\`\`\`\n${truncated}\n\`\`\`\n</details>\n\n**Action required:** Review and either reconcile manually or run \`terraform apply\` to restore compliance.\n\n> Run ID: ${{ github.run_id }}`
+            });
+
+      - name: Notify Slack — drift detected
+        if: steps.drift.outputs.exitcode == '2' && secrets.SLACK_WEBHOOK_URL != ''
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": "🚨 *Infrastructure Drift Detected* — `${{ github.repository }}`\nTerraform plan detected changes in live AWS infrastructure.\nA GitHub issue has been created. Run ID: ${{ github.run_id }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+      - name: No drift — log clean state
+        if: steps.drift.outputs.exitcode == '0'
+        run: echo "✅ No drift detected. Infrastructure matches Terraform state."
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 5. DESTROY — manual workflow_dispatch only, separate strict environment
+  # ───────────────────────────────────────────────────────────────────────────
+  destroy:
+    name: "Terraform Destroy"
+    runs-on: ubuntu-latest
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'destroy'
+    environment:
+      name: production-destroy
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume:    ${{ secrets.AWS_ROLE_ARN }}
+          aws-region:        ${{ secrets.TF_STATE_REGION }}
+          role-session-name: GitHubActions-Destroy
+
+      - name: Terraform init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=landingzone/terraform.tfstate" \
+            -backend-config="region=${{ secrets.TF_STATE_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="kms_key_id=${{ secrets.TF_STATE_KMS_KEY_ID }}" \
+            -backend-config="dynamodb_table=${{ secrets.TF_STATE_LOCK_TABLE }}"
+
+      - name: Terraform destroy
+        run: terraform destroy -auto-approve -no-color
+
+      - name: Notify Slack — destroy complete
+        if: always() && secrets.SLACK_WEBHOOK_URL != ''
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": "🗑️ *Terraform Destroy Completed* — `${{ github.repository }}`\nActor: `${{ github.actor }}`\nRun: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

@@ -1,0 +1,7 @@
+minimum_severity: MEDIUM
+
+exclude:
+  # NAT Gateway EIPs are intentionally public — this is by design for private subnet egress
+  - AVD-AWS-0085
+
+custom_checks: []

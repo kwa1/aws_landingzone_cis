@@ -1,0 +1,101 @@
+# Copy to terraform.tfvars and adjust for your environment.
+# Never commit terraform.tfvars to source control.
+
+project_name = "acme-lz"
+environment  = "prod"
+aws_region   = "eu-west-2"
+
+# ── Network ──────────────────────────────────────────────────────────────────
+vpc_cidr             = "10.20.0.0/16"
+az_count             = 3
+enable_nat_gateway   = true
+single_nat_gateway   = false
+enable_vpc_endpoints = true
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+log_retention_days            = 365
+cloudtrail_log_retention_days = 365
+log_expiration_days           = 3650
+
+# ── R-09: WORM object lock — set true for PCI-DSS/HIPAA/SOX (new buckets only)
+enable_object_lock = false
+object_lock_days   = 365
+
+# ── CloudTrail & detection ────────────────────────────────────────────────────
+is_organization_trail      = false
+enable_cloudtrail_insights = true  # R-08
+
+guardduty_finding_frequency = "FIFTEEN_MINUTES"
+macie_finding_frequency     = "FIFTEEN_MINUTES"
+
+# ── Security Hub standards ────────────────────────────────────────────────────
+enable_security_hub_cis   = true
+enable_security_hub_afsbp = true
+
+# ── Alerting ──────────────────────────────────────────────────────────────────
+alarm_email            = "security-alerts@example.com"
+alarm_ok_notifications = false
+
+# ── Enterprise scanning ───────────────────────────────────────────────────────
+enable_inspector       = true
+enable_macie           = true
+enable_access_analyzer = true
+access_analyzer_type   = "ACCOUNT" # use ORGANIZATION if in management account
+
+# ── R-01: Organizations (management account only) ─────────────────────────────
+is_management_account = false
+# org_root_id         = "r-xxxx"      # required when is_management_account = true
+# security_account_id = "123456789012" # security/audit account for delegated admin
+approved_regions = ["eu-west-2", "eu-west-1", "us-east-1"]
+required_tags    = ["Project", "Environment", "Owner", "CostCenter"]
+
+# ── R-02: IAM Identity Center / SSO ──────────────────────────────────────────
+# sso_instance_arn = "arn:aws:sso:::instance/ssoins-xxxx"
+sso_account_assignments = []
+# Example:
+# sso_account_assignments = [
+#   {
+#     account_id     = "111111111111"
+#     permission_set = "power_user"
+#     principal_id   = "906767778d4e-aaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" # group ID from IAM Identity Center
+#     principal_type = "GROUP"
+#   }
+# ]
+
+# ── G-06: S3 Server Access Logging ───────────────────────────────────────────
+# log_access_log_target_bucket_id = ""  # leave empty → self-logging on the log bucket
+
+# ── G-07: Cross-region S3 Replication (DR) ───────────────────────────────────
+# log_replication_destination_bucket_arn  = "arn:aws:s3:::acme-lz-central-logs-replica"
+# log_replication_destination_kms_key_arn = "arn:aws:kms:eu-west-1:123456789012:key/xxx"
+
+# ── R-04: Network Firewall ────────────────────────────────────────────────────
+# firewall_subnet_ids is now automatically derived from the vpc module output.
+# Set enable_network_firewall = true to provision dedicated /28 firewall subnets.
+enable_network_firewall = false
+firewall_allowed_egress_domains = [
+  ".amazonaws.com",
+  ".github.com",
+  ".docker.io",
+  ".docker.com",
+  ".pypi.org",
+  ".npmjs.com",
+  ".ubuntu.com"
+]
+
+# ── R-07: WAF + Shield Advanced ───────────────────────────────────────────────
+waf_scope              = "REGIONAL"
+waf_rate_limit         = 2000
+enable_shield_advanced = false # USD ~3000/month commitment
+shield_protected_resources = {}
+# Example:
+# shield_protected_resources = {
+#   "prod-alb" = "arn:aws:elasticloadbalancing:eu-west-2:123456789012:loadbalancer/app/prod-alb/xxx"
+# }
+
+# ── Extra tags ────────────────────────────────────────────────────────────────
+tags = {
+  Owner      = "platform-team"
+  CostCenter = "security"
+  DataClass  = "internal"
+}

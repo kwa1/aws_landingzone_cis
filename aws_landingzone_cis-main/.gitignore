@@ -1,0 +1,44 @@
+﻿# Terraform state files — never commit
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+
+# Terraform plan files — may contain sensitive data
+*.tfplan
+tfplan
+
+# Terraform variable files with sensitive values
+terraform.tfvars
+*.auto.tfvars
+!terraform.tfvars.example
+
+# Terraform working directories
+**/.terraform/
+
+# Crash log files
+crash.log
+crash.*.log
+
+# Terraform overrides (local dev only)
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# CLI configuration (may contain credentials)
+.terraformrc
+terraform.rc
+
+# Cost estimation outputs
+infracost.txt
+infracost-breakdown.txt
+.infracost/
+
+# macOS
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
