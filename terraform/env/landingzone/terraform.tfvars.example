@@ -1,0 +1,27 @@
+# Copy to terraform.tfvars and adjust for your environment
+
+project_name = "acme-lz"
+environment  = "prod"
+aws_region   = "eu-west-2"
+
+# Network
+vpc_cidr           = "10.20.0.0/16"
+az_count           = 3
+enable_nat_gateway = true
+single_nat_gateway = false # true saves cost but reduces resilience
+enable_vpc_endpoints = true
+
+# Logging
+log_retention_days            = 365
+cloudtrail_log_retention_days = 365
+
+# Security Hub standards
+enable_security_hub_cis   = true
+enable_security_hub_afsbp = true
+
+# Extra tags
+tags = {
+  Owner       = "platform-team"
+  CostCenter  = "security"
+  DataClass   = "internal"
+}
